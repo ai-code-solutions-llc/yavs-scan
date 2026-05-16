@@ -1,0 +1,98 @@
+# Reusable YAVS scan workflow.
+#
+# DESTINATION (this is NOT used from inside the YAVS monorepo):
+#   ai-code-solutions-llc/yavs-scan/.github/workflows/scan.yml
+# in a PUBLIC repo, tagged @v1 (and @v1.x.y). Customers
+# reference it from a tiny stub (see customer-stub.yml) so they get
+# scanner-version bumps by re-pinning a newer tag and never manage
+# scanner binaries themselves.
+#
+# Runs inside the canonical scanner runtime image
+# (ghcr.io/ai-code-solutions-llc/yavs-scanners:latest) so ALL scanners
+# — including gosec (needs the Go toolchain) — are guaranteed present
+# and at the versions YAVS's wrappers are tested against. The image is
+# public, so no registry login step is needed.
+#
+# Contract with the YAVS backend (worker dispatch_scan):
+#   - triggered via workflow_dispatch with inputs scan_id /
+#     config_json / callback_url
+#   - config_json is the resolved scanner config dict, JSON-encoded;
+#     its `scanners` list (if present) is the authoritative allowlist
+#   - the YAVS CLI's --callback-url + --scan-id handle everything: it
+#     mints a GitHub OIDC token (requires id-token: write) and POSTs
+#     the SARIF to {callback_url}/{scan_id}/results, which the backend
+#     authenticates by validating that OIDC token.
+
+name: yavs-scan-reusable
+
+on:
+  workflow_call:
+    inputs:
+      scan_id:
+        required: true
+        type: string
+      config_json:
+        required: true
+        type: string
+      callback_url:
+        required: true
+        type: string
+      runner:
+        # Enterprise customers can target self-hosted runners from
+        # their stub without forking this workflow.
+        required: false
+        type: string
+        default: ubuntu-latest
+
+permissions:
+  id-token: write   # lets the YAVS CLI mint the OIDC token YAVS validates
+  contents: read
+
+jobs:
+  scan:
+    runs-on: ${{ inputs.runner }}
+    container:
+      # The canonical YAVS scanner runtime: all 13 tools + Go +
+      # pinned versions. Public image, no auth needed.
+      image: ghcr.io/ai-code-solutions-llc/yavs-scanners:latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          # Full history so secret scanners (Gitleaks/TruffleHog) see
+          # prior commits, not just the tip.
+          fetch-depth: 0
+
+      - name: Resolve scanner allowlist from config
+        id: cfg
+        shell: bash
+        run: |
+          echo '${{ inputs.config_json }}' > /tmp/yavs-config.json
+          SCANNERS=$(python3 -c "import json; c=json.load(open('/tmp/yavs-config.json')); print(','.join(c.get('scanners') or []))")
+          echo "scanners=$SCANNERS" >> "$GITHUB_OUTPUT"
+
+      - name: Run YAVS scan + report back
+        shell: bash
+        # The CLI does the heavy lifting: runs the scanners, writes
+        # SARIF, mints the OIDC token from the Actions env, and POSTs
+        # results to {callback_url}/{scan_id}/results. --continue-on-error
+        # so one flaky scanner doesn't fail the whole run.
+        run: |
+          set -o pipefail
+          COMMON=( . --output-dir /tmp/yavs-out --no-ai --continue-on-error
+                   --callback-url "${{ inputs.callback_url }}"
+                   --scan-id "${{ inputs.scan_id }}" )
+          if [ -n "${{ steps.cfg.outputs.scanners }}" ]; then
+            yavs scan "${COMMON[@]}" --scanners "${{ steps.cfg.outputs.scanners }}"
+          else
+            yavs scan "${COMMON[@]}" --sbom --sast --secrets --compliance
+          fi
+
+      - name: Upload SARIF artifact (fallback if callback unreachable)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: yavs-sarif
+          path: /tmp/yavs-out/*.sarif
+          if-no-files-found: warn
+          retention-days: 7
